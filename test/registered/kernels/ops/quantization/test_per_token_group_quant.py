@@ -31,6 +31,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.kernels.ops.quantization.per_token_group_quant import (
     per_token_group_quant,
+    per_token_group_quant_bmm,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -233,6 +234,94 @@ def test_fp32_pow2_public_fallback(dtype, group_size):
     q_ref, s_ref = ref_fp8_fp32_pow2(x, group_size)
     assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
     assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("tokens,groups", [(1, 2), (5, 8), (6, 8), (12, 3), (96, 8)])
+def test_bmm_group_quant_fp32_pow2(tokens, groups):
+    from sglang.kernels.arch import current_arch
+
+    if not current_arch().is_sm(9, 0):
+        pytest.skip("Hopper uses FP32 power-of-two scales")
+
+    torch.manual_seed(17)
+    x = torch.randn(groups, tokens, 1024, dtype=torch.bfloat16, device="cuda")
+    # Exercise both a zero group and a scale boundary with FP8 rounding ties.
+    x[0, 0, :32] = 0
+    x[-1, -1, -32:] = 448
+    x[-1, -1, -2:] = x.new_tensor([1.0625, -1.1875])
+    x = x.transpose(0, 1)
+    q, scale = per_token_group_quant_bmm(x)
+    want_q, want_scale = ref_fp8_fp32_pow2(x.flatten(1))
+    assert q.is_contiguous() and q.dtype == fp8_dtype
+    assert scale.dtype == torch.float32
+    assert scale.stride() == (1, (tokens + 3) // 4 * 4)
+    assert torch.equal(q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(scale.view(torch.int32), want_scale.view(torch.int32))
+
+
+def test_bmm_group_quant_rejects_invalid_views():
+    from sglang.kernels.arch import current_arch
+
+    if not current_arch().is_sm(9, 0):
+        pytest.skip("Hopper uses FP32 power-of-two scales")
+
+    buf = torch.empty(8 * 6 * 1024 + 8, device="cuda", dtype=torch.bfloat16)
+    x = buf[:-8].view(8, 6, 1024).transpose(0, 1)
+    shifted = buf[8:].view(8, 6, 1024).transpose(0, 1)
+    q, scales = per_token_group_quant_bmm(x[:0])
+    assert q.shape == (0, 8192) and scales.shape == (0, 256)
+    for bad in (x.contiguous(), shifted, x.half(), x[:, :, :512]):
+        with pytest.raises(RuntimeError):
+            per_token_group_quant_bmm(bad)
+    with pytest.raises(ValueError, match="resolved"):
+        per_token_group_quant_bmm(torch._neg_view(x))
+
+
+def test_bmm_group_quant_wo_b_hooks_and_views():
+    from types import SimpleNamespace
+
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.linear import RowParallelLinear
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.deepseek_v4 import MqaAttentionBase
+    from sglang.srt.runtime_context import get_context
+
+    if not current_arch().is_sm(9, 0) or not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+        pytest.skip("Requires Hopper DeepGEMM")
+
+    with get_context().override_server_args():
+        with torch.device("cuda"):
+            linear = RowParallelLinear(
+                8192,
+                5120,
+                bias=False,
+                parallel_group="replicated",
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    weight_block_size=[32, 32],
+                    scale_fmt="ue8m0",
+                ),
+            )
+        linear.small_m_w8a16 = False
+        layer = SimpleNamespace(is_dsv41=True, attn_tp_size=1, wo_b=linear)
+
+        def prepare(x, mode=ForwardMode.TARGET_VERIFY):
+            return MqaAttentionBase._maybe_quantize_wo_b(layer, x, mode)
+
+        buf = torch.randn(8 * 6 * 1024 + 8, device="cuda", dtype=torch.bfloat16)
+        x = buf[:-8].view(8, 6, 1024).transpose(0, 1)
+        q, scale = prepare(x)
+        want_q, want_scale = ref_fp8_fp32_pow2(x.flatten(1))
+        assert torch.equal(q.view(torch.uint8), want_q.view(torch.uint8))
+        assert torch.equal(scale, want_scale)
+        with linear.register_forward_pre_hook(lambda mod, args: None):
+            assert prepare(x) is x
+        assert prepare(x, ForwardMode.EXTEND) is x
+        shifted = buf[8:].view(8, 6, 1024).transpose(0, 1)
+        for view in (torch._neg_view(x), shifted, x.contiguous(), x[:0]):
+            assert prepare(view) is view
 
 
 def _decode_packed_exp(s_int32: torch.Tensor, ng: int) -> torch.Tensor:

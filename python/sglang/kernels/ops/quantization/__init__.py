@@ -33,6 +33,12 @@ for _name in (
 del _name
 
 register_op("quantization.per_token_group_quant", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "quantization.per_token_group_quant_bmm",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    module="per_token_group_quant",
+)
 
 for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
     register_op(

@@ -82,6 +82,39 @@ def _jit_module(
     )
 
 
+@cache_once
+def _jit_bmm_quant_module() -> Module:
+    from sglang.kernels.arch import current_arch
+
+    if not current_arch().is_sm(9, 0):
+        raise RuntimeError("BMM group quantization requires SM90")
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "per_token_group_quant_bmm",
+        *args,
+        cuda_files=["gemm/per_token_group_quant.cuh"],
+        cuda_wrappers=[("quantize", f"per_token_group_quant_bmm<{args}>")],
+        extra_cuda_cflags=["--use_fast_math"],
+    )
+
+
+@debug_kernel_api
+def per_token_group_quant_bmm(input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SM90 BF16 [T,G,1024] backed by contiguous [G,T,1024] to flat E4M3.
+
+    Each block of 32 gets a power-of-two FP32 scale in DeepGEMM's TMA layout.
+    """
+    if input.is_neg():
+        raise ValueError("BMM quantization requires a resolved input")
+    tokens, groups, rank = input.shape
+    width = groups * rank
+    q = input.new_empty((tokens, width), dtype=torch.float8_e4m3fn)
+    scales = input.new_empty((width // 32, (tokens + 3) // 4 * 4), dtype=torch.float32)
+    if tokens and groups:
+        _jit_bmm_quant_module().quantize(input.transpose(0, 1), q, scales)
+    return q, scales.t()[:tokens]
+
+
 def _infer_scale_layout(
     output_s: torch.Tensor, scale_ue8m0: bool, num_groups: int
 ) -> Tuple[bool, bool]:

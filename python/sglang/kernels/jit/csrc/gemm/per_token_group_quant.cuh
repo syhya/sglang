@@ -474,6 +474,63 @@ __global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_
   PDLTriggerSecondary<kUsePDL>();
 }
 
+// A BMM produces [G, T, 1024]. Treat G as the expert axis in the
+// accessors so the output can be token-major without a separate copy.
+using BmmQuantTrait = QuantTrait<bf16_t, fp8_e4m3_t, 32, true, false, false, true, false>;
+
+template <bool kUsePDL>
+__global__ void per_token_group_quant_bmm_kernel(const __grid_constant__ QuantKernelParams params) {
+  constexpr auto kLanes = BmmQuantTrait::kNumLanes;
+  const auto group = threadIdx.x / kLanes;
+  const auto lane = device::get_lane_id<kLanes>();
+  device::PDLWaitPrimary<kUsePDL>();
+  BmmQuantTrait::run(params, blockIdx.y, blockIdx.x, group, lane);
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+template <bool kUsePDL>
+void per_token_group_quant_bmm(
+    tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
+  using namespace host;
+  constexpr uint32_t kRank = 1024;
+  constexpr uint32_t kGroups = kRank / BmmQuantTrait::kGroupSize;
+  constexpr uint32_t kThreads = kGroups * BmmQuantTrait::kNumLanes;
+  static_assert(kThreads % device::kWarpThreads == 0);
+  auto G = SymbolicSize{"groups"};
+  auto T = SymbolicSize{"tokens"};
+  auto device = SymbolicDevice{};
+  TensorMatcher({G, T, kRank})  //
+      .with_dtype<bf16_t>()
+      .with_device<kDLGPU>(device)
+      .ensure_alignment(32)
+      .verify(input);
+  CHECK_HOST(G.unwrap() <= 65535 && T.unwrap() <= 65535);
+  const auto groups = static_cast<uint32_t>(G.unwrap());
+  const auto tokens = static_cast<uint32_t>(T.unwrap());
+  if (!tokens || !groups) return;
+  const auto padded = div_ceil(tokens, 4u) * 4;
+  TensorMatcher({T, groups * kRank})  //
+      .with_dtype<fp8_e4m3_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(output_q);
+  TensorMatcher({groups * kGroups, padded})  //
+      .with_dtype<float>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(output_s);
+  const auto params = QuantKernelParams{
+      .input = {input.data_ptr(), tokens * kRank, kRank},
+      .output = {output_q.data_ptr(), kRank, groups * kRank},
+      .scale = {output_s.data_ptr(), padded * kGroups, 1, padded, kGroups},
+      .num_tokens = tokens,
+      .hidden_size = kRank,
+  };
+  params.scale.check_overflow(groups, tokens);
+  LaunchKernel({tokens, groups}, kThreads, device.unwrap())
+      .config({.use_pdl = kUsePDL})(per_token_group_quant_bmm_kernel<kUsePDL>, params);
+}
+
 // ---------------------------------------------------------------------------
 // Masked schedule (EP-MoE): grid (groups, token_blocks, experts); the token
 // axis grid-strides up to the device-side masked_m[e].

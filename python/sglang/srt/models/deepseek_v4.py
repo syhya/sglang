@@ -125,10 +125,12 @@ from sglang.srt.layers.quantization.batch_invariant_quant import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
+    batch_invariant_or_deterministic,
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
     zero_deepgemm_mxfp8_scale_rows,
@@ -229,6 +231,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -1248,6 +1251,85 @@ class MqaAttentionBase(nn.Module):
         # kernel), not in wo_a's epilogue. Only a FlashInfer MXFP8 wo_b has
         # `weight`; other quant methods (GGUF) are decided above.
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
+
+    def _maybe_quantize_wo_b(self, o, forward_mode):
+        # Hopper BF16 einsum leaves [G,T,R] storage. WO-B can consume the
+        # quantized pair directly only on the block32 DeepGEMM path.
+        if not (
+            _is_cuda
+            and self.is_dsv41
+            and self.attn_tp_size == 1
+            and forward_mode.is_target_verify()
+            and get_platform().is_sm90
+            and not torch.compiler.is_compiling()
+            and type(o) is torch.Tensor
+            and o.is_cuda
+            and o.dtype == torch.bfloat16
+            and o.shape[1:] == (8, 1024)
+            and 1 < o.shape[0] <= 384
+            and o.stride() == (1024, o.shape[0] * 1024, 1)
+            and o.data_ptr() % 32 == 0
+            and not o.is_neg()
+            and not o.requires_grad
+        ):
+            return o
+
+        linear = self.wo_b
+        if (
+            type(linear) is not RowParallelLinear
+            or type(linear.quant_method) is not Fp8LinearMethod
+            or not linear.input_is_parallel
+            or linear.use_decode_attn_tp
+            or getattr(linear.tp_group, "world_size", 1) != 1
+            or linear.bias is not None
+            or getattr(linear, "small_m_w8a16", True)
+            or get_forward().sp_active
+            or get_lora().enable_lora
+            or get_lora().lora_paths
+            or batch_invariant_or_deterministic()
+            or get_exec().offload.cpu_offload_gb
+            or get_exec().offload.offload_group_size > 0
+            # Wrappers and hooks must still see the BF16 input.
+            or "forward" in vars(linear)
+            or linear._forward_pre_hooks
+            or linear._forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+        ):
+            return o
+
+        method = linear.quant_method
+        gemm = method.w8a8_block_fp8_linear
+        if not (
+            method.block_quant
+            and method.weight_block_size == [32, 32]
+            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and not DEEPGEMM_SCALE_UE8M0
+            and isinstance(gemm, functools.partial)
+            and gemm.func is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and gemm.keywords.get("act_scale_ue8m0", False)
+        ):
+            return o
+        weight, scale = linear.weight, linear.weight_scale_inv
+        if not (
+            weight.device == scale.device == o.device
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.shape == (5120, 8192)
+            and weight.is_contiguous()
+            and scale.dtype == torch.float32
+            and scale.shape == (160, 256)
+            and scale.is_contiguous()
+            and weight.data_ptr() % 16 == scale.data_ptr() % 16 == 0
+            and not weight.is_neg()
+            and not scale.is_neg()
+        ):
+            return o
+
+        from sglang.kernels.ops.quantization.per_token_group_quant import (
+            per_token_group_quant_bmm,
+        )
+
+        return per_token_group_quant_bmm(o)
 
     def _kernel_num_heads(self, num_tokens: int, attn_backend) -> int:
         if self.attn_tp_size == 1 or (
@@ -3245,6 +3327,7 @@ class MQALayer(MqaAttentionBase):
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
                         )
+                        o = self._maybe_quantize_wo_b(o, forward_batch.forward_mode)
                 else:
                     o = _apply_gguf_grouped_wo_a(
                         o,

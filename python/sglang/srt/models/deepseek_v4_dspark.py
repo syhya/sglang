@@ -327,9 +327,10 @@ class DSparkAttention(MqaAttentionBase):
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
                 fast_path=self.is_dsv41,
             )
+            o = self._maybe_quantize_wo_b(o, forward_batch.forward_mode)
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = o.flatten(1) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)
