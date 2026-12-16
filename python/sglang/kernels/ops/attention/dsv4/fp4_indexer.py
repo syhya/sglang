@@ -233,6 +233,117 @@ def flat_selection_slots(
     )
 
 
+@triton.jit(do_not_specialize=["num_slots"])
+def _prefill_indexer_prefix_kernel(
+    Positions,
+    Slots,
+    Raw,
+    Pages,
+    Lengths,
+    Starts,
+    num_slots,
+    pos_stride,
+    page_stride,
+    col_stride,
+    RATIO: tl.constexpr,
+    K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, K)
+    pos = tl.load(Positions + row * pos_stride)
+    # Check padding in the original signed width. A large negative sentinel
+    # can look like a positive length after the plan narrows it to int32.
+    if Lengths is None:
+        valid = pos >= (col + 1) * RATIO - 1
+    else:
+        valid = (pos >= 0) & (col < tl.load(Lengths + row))
+    tl.store(Raw + row * K + col, tl.where(valid, col, -1))
+    if Pages is not None:
+        start = tl.load(Starts + row).to(tl.int64) if Starts is not None else 0
+        idx = start + col
+        slot = tl.load(Slots + idx, valid & (start >= 0) & (idx < num_slots), -1)
+        tl.store(Pages + row * page_stride + col.to(tl.int64) * col_stride, slot)
+
+
+def prefill_indexer_prefix(
+    positions: torch.Tensor,
+    ratio: int,
+    slots: torch.Tensor,
+    raw_indices: torch.Tensor,
+    page_indices: torch.Tensor | None,
+    *,
+    compress_lens: torch.Tensor | None = None,
+    request_starts: torch.Tensor | None = None,
+) -> bool:
+    """Write all visible keys in order when each compressed context fits K.
+
+    Without a plan, use absolute positions and assume one request if writing
+    pages. Decline unsupported CUDA views before modifying either output.
+    """
+    raw, pages = raw_indices, page_indices
+    device = raw.device
+    # A pointer cannot represent a lazy sign bit, including on a destination.
+    for t in (positions, slots, raw, pages, compress_lens, request_starts):
+        if t is not None and (
+            t.device != device or t.layout != torch.strided or t.is_neg()
+        ):
+            return False
+    if (
+        not raw.is_cuda
+        or raw.ndim != 2
+        or raw.dtype != torch.int32
+        or not raw.is_contiguous()
+        or raw.shape[1] not in (512, 1024)
+        or positions.ndim != 1
+        or positions.dtype not in (torch.int32, torch.int64)
+        or ratio not in (1, 2)
+        or slots.ndim != 1
+        or slots.dtype not in (torch.int32, torch.int64)
+        or not slots.is_contiguous()
+    ):
+        return False
+    rows, k = positions.numel(), raw.shape[1]
+    for t in (compress_lens, request_starts):
+        if t is not None and (
+            t.shape != (rows,) or t.dtype != torch.int32 or not t.is_contiguous()
+        ):
+            return False
+    if raw.shape[0] < rows:
+        return False
+    if pages is not None:
+        if pages.ndim != 2 or pages.dtype != torch.int32:
+            return False
+        h, w = pages.shape
+        sr, sc = pages.stride()
+        if h < rows or w < k or not (sr >= w * sc > 0 or sc >= h * sr > 0):
+            return False
+        if (
+            rows
+            and raw.untyped_storage().data_ptr() == pages.untyped_storage().data_ptr()
+        ):
+            return False
+        if pages.shape != (rows, k):
+            pages.fill_(-1)
+    if raw.shape[0] > rows:
+        raw[rows:].fill_(-1)
+    if rows:
+        _prefill_indexer_prefix_kernel[(rows,)](
+            positions,
+            slots,
+            raw,
+            pages,
+            compress_lens,
+            request_starts,
+            slots.numel(),
+            positions.stride(0),
+            *(pages.stride() if pages is not None else (0, 0)),
+            ratio,
+            k,
+            num_warps=4,
+        )
+    return True
+
+
 @triton.jit
 def _index_k_rope_pack_kernel(
     X,

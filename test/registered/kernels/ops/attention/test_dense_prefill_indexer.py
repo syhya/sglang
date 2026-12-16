@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     candidate_scores,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
+from sglang.kernels.ops.attention.dsv4.fp4_indexer import prefill_indexer_prefix
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_fp4
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
@@ -21,7 +22,9 @@ from sglang.kernels.ops.quantization.fp4_indexer_quant import (
 from sglang.kernels.ops.quantization.fp4_to_fp8 import widen_fp4_to_fp8
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer import (
+    FullTopKIndexer,
     TopKSelector,
     dense_blocks,
     scoring,
@@ -502,6 +505,138 @@ class TestDensePrefillIndexer(CustomTestCase):
         torch.testing.assert_close(
             picked.sort(descending=True).values, expected.topk(blocks.shape[1]).values
         )
+
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
+    @torch.inference_mode()
+    def test_hopper_full_topk_causal_limit(self):
+        config = SimpleNamespace(
+            index_n_heads=32,
+            index_head_dim=128,
+            index_topk=512,
+            qk_rope_head_dim=64,
+            q_lora_rank=128,
+            hidden_size=128,
+            kv_source_layer_ids=[],
+            candidate_topk_blocks=0,
+            candidate_source_layer_id=-1,
+            candidate_block_size=8,
+        )
+        indexer = DeepseekV41Indexer(config, 2, 512, None, prefix="").cuda().eval()
+        torch.manual_seed(17)
+        for param in indexer.parameters():
+            param.normal_(std=0.01)
+        # Ordinary eager rows with cached history. Every visible key fits at
+        # 1025, but the next token makes the newest row depend on scores.
+        ids = torch.tensor([1, 0], device="cuda")
+        counts = ids.new_tensor([2, 3])
+        table = torch.arange(2 * 1026, device="cuda").view(2, 1026)
+        for n in (1025, 1026):
+            source = make_inputs([(2, 1), (3, n // 2)], ratio=2)
+            gather = Mock(return_value=source["kv"])
+            backend = FullTopKIndexer(
+                token_to_kv_pool=SimpleNamespace(
+                    layer_transfer_counter=None, get_low_ratio_index_k_fp4=gather
+                ),
+                req_to_token=table,
+                use_deep_gemm_prefill=True,
+                use_deep_gemm_decode=False,
+                selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+            )
+            raw = torch.full((7, 512), 99, dtype=torch.int32, device="cuda")
+            pages = raw.new_full((7, 520), 99)
+            inputs = PrefillInputs(
+                indexer=indexer,
+                layer_id=2,
+                compress_ratio=2,
+                freqs_cis=torch.ones(n, 32, device="cuda", dtype=torch.complex64),
+                x=torch.randn(5, 128, device="cuda", dtype=torch.bfloat16),
+                q_lora=torch.randn(5, 128, device="cuda", dtype=torch.bfloat16),
+                positions=ids.new_tensor([0, 1, n - 3, n - 2, n - 1]),
+                req_rows=ids.repeat_interleave(counts, output_size=5),
+                req_pool_indices=ids,
+                k_slots=scoring.prefill_k_slots(
+                    req_to_token=table,
+                    req_pool_indices=ids,
+                    seq_lens_cpu=[2, n],
+                    ratio=2,
+                ),
+                index_plans={},
+                kv_page_table=torch.empty(0, device="cuda"),
+                seq_lens_cpu=[2, n],
+                rows_per_request=[2, 3],
+                rows_per_request_device=counts,
+                out_raw_indices=raw,
+                out_page_indices=pages,
+            )
+            backend.topk_prefill(inputs)
+            self.assertTrue((raw[5:] == -1).all() and (pages[5:] == -1).all())
+            self.assertTrue((pages[:, 512:] == -1).all())
+            picks = raw[:5]
+            slots = table[inputs.req_rows[:, None], 2 * picks.clamp_min(0)] // 2
+            torch.testing.assert_close(
+                pages[:5, :512], torch.where(picks >= 0, slots, -1).int()
+            )
+            if n == 1025:
+                gather.assert_not_called()
+                # An observable projection forces the scorer. The plan and
+                # ordered output must survive this transition unchanged.
+                plan = inputs.index_plans[2]
+                original = raw.clone(), pages.clone()
+                observed = []
+                with indexer.weights_proj.register_forward_hook(
+                    lambda _, args, output: observed.append(output[0].shape)
+                ):
+                    backend.topk_prefill(inputs)
+                self.assertEqual(observed, [(5, 32)])
+                self.assertIs(inputs.index_plans[2], plan)
+                torch.testing.assert_close((raw, pages), original)
+            else:
+                gather.assert_called_once()
+                data = scoring.get_deep_gemm_prefill_data(inputs)
+                source.update(q=(data.q_fp4, data.q_sf), weights=data.weights)
+                selected = torch.where(
+                    picks >= 0, picks + source["starts"][:, None], -1
+                )
+                self.assert_topk(source, selected, dense_scores(source))
+
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
+    def test_hopper_prefix_views(self):
+        # A large negative position would wrap to length three in int32.
+        # A CP rank can also supply nonconsecutive, strided positions.
+        pos = torch.tensor(
+            [-(1 << 33) + 5, 9, -1, 9, 0, 9, 1, 9, 2048, 9], device="cuda"
+        )[::2]
+        slots = torch.arange(1024, device="cuda").flip(0)
+        raw = torch.empty((6, 1024), dtype=torch.int32, device="cuda")
+        storage = raw.new_full((6, 2048), 73)
+        pages = storage[:, ::2]
+        lengths = ((pos + 1) // 2).int()
+        starts = torch.zeros_like(lengths)
+        cols = torch.arange(1024, device="cuda", dtype=torch.int32)
+        valid = cols < pos.new_tensor([0, 0, 0, 1, 1024, 0])[:, None]
+
+        def write(p, ids, out, dest, lens, offsets):
+            return prefill_indexer_prefix(
+                p, 2, ids, out, dest, compress_lens=lens, request_starts=offsets
+            )
+
+        for dest, lens, offsets in ((None, None, None), (pages, lengths, starts)):
+            raw.fill_(42)
+            self.assertTrue(write(pos, slots, raw, dest, lens, offsets))
+            torch.testing.assert_close(raw, torch.where(valid, cols, -1))
+        torch.testing.assert_close(pages, torch.where(valid, 1023 - cols, -1))
+        self.assertTrue((storage[:, 1::2] == 73).all())
+
+        # Decline lazy views before writing live rows or clearing padding.
+        raw.fill_(12)
+        pages.fill_(13)
+        args = [pos, slots, raw, pages, lengths, starts]
+        for i, tensor in enumerate(args):
+            with self.subTest(operand=i):
+                views = args.copy()
+                views[i] = torch._neg_view(tensor)
+                self.assertFalse(write(*views))
+                self.assertTrue((raw == 12).all() and (pages == 13).all())
 
     @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
     def test_hopper_consumer_selects_published_blocks(self):

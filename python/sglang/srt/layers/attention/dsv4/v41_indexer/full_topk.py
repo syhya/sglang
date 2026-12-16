@@ -12,20 +12,27 @@ from sglang.kernels.ops.attention.deep_select import (
     topk_page_transform,
 )
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
+from sglang.kernels.ops.attention.dsv4.fp4_indexer import prefill_indexer_prefix
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
+    flat_index_logits_widen_to_fp8,
 )
+from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
+from sglang.srt.layers.linear import ReplicatedLinear
 
 from .scoring import (
+    PrefillIndexPlan,
     decode_scores,
     dense_prefill_topk,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
+    prefill_index_plan,
     prefill_requests,
     select_decode,
     sharded_dense_prefill_topk,
     write_prefill,
 )
+from .selector import TopKSelector
 from .types import (
     DecodeInputs,
     PrefillInputs,
@@ -35,7 +42,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     from .scoring import DeepGEMMPrefillData
-    from .selector import TopKSelector
 
 
 def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
@@ -43,6 +49,32 @@ def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
     # LiteTopK needs rows x keys to fill the GPU: with few rows a CTA per 4 rows scans the whole key range and the
     # dense path wins. Rows of at most 6144 keys make every block dense (no sampling), where LiteTopK wins at any size.
     return (num_rows >= 512 and num_rows * max_len >= 1 << 26) or max_len <= 6144
+
+
+# Bypassing overridden projections or selector methods can drop side effects.
+_LINEAR = ReplicatedLinear.forward
+_WEIGHTS = DeepseekV41Indexer.head_weights_raw
+_RAGGED = TopKSelector.ragged
+_OFFSETS = TopKSelector.zero_offsets
+
+
+def _can_skip_projections(inputs: PrefillInputs) -> bool:
+    indexer = inputs.indexer
+    return (
+        type(indexer) is DeepseekV41Indexer
+        and indexer.n_local_heads == indexer.n_heads
+        and getattr(indexer.head_weights_raw, "__func__", None) is _WEIGHTS
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and not torch.nn.modules.module._global_forward_hooks
+        and all(
+            type(layer) is ReplicatedLinear
+            and getattr(layer.forward, "__func__", None) is _LINEAR
+            and "apply" not in getattr(layer.quant_method, "__dict__", {})
+            and not layer._forward_pre_hooks
+            and not layer._forward_hooks
+            for layer in (indexer.wq_b, indexer.weights_proj)
+        )
+    )
 
 
 class FullTopKIndexer:
@@ -81,7 +113,69 @@ class FullTopKIndexer:
         else:
             self._torch_decode(inputs)
 
+    def _try_causal_prefix(self, inputs: PrefillInputs) -> bool:
+        # Hopper's fp32 ragged top-k v2 with zero offsets returns the prefix
+        # without reading scores when *every* full context (including cache) fits.
+        plans, lengths = inputs.index_plans, inputs.seq_lens_cpu
+        ratio = inputs.compress_ratio
+        if plans is None or not isinstance(lengths, list):
+            return False
+        if type(ratio) is not int or ratio not in (1, 2):
+            return False
+        k = inputs.indexer.index_topk
+        if type(k) is not int or k not in (512, 1024):
+            return False
+        for length in lengths:
+            if type(length) is not int or not 0 <= length // ratio <= k:
+                return False
+
+        raw, pages = inputs.out_raw_indices, inputs.out_page_indices
+        selector = self.selector
+        if (
+            torch.compiler.is_compiling()
+            or inputs.row_shard is not None
+            or self.use_prefill_lite_topk
+            or type(selector) is not TopKSelector
+            or not selector.backend.is_sgl_kernel()
+            or getattr(selector.ragged, "__func__", None) is not _RAGGED
+            or getattr(selector.zero_offsets, "__func__", None) is not _OFFSETS
+            or not raw.is_cuda
+            or raw.ndim != 2
+            or raw.shape[1] != k
+            or inputs.positions.ndim != 1
+            or inputs.positions.device != raw.device
+            or not flat_index_logits_widen_to_fp8()
+            or self.token_to_kv_pool.layer_transfer_counter is not None
+            or torch.cuda.is_current_stream_capturing()
+            or not _can_skip_projections(inputs)
+        ):
+            return False
+
+        # Only multi-request page writes need new per-row starts. Preserve
+        # existing plans (including None) and share the scorer's unmodified plan.
+        plan = plans.get(ratio)
+        if not inputs.k_slots.numel() or (plan is None and ratio in plans):
+            inputs.reset_outputs()
+            return True
+        if plan is not None and not isinstance(plan, PrefillIndexPlan):
+            return False
+        if plan is None and pages is not None and len(lengths) > 1:
+            plan = prefill_index_plan(inputs)
+            plans[ratio] = plan
+        return prefill_indexer_prefix(
+            inputs.positions,
+            ratio,
+            inputs.k_slots,
+            raw,
+            pages,
+            compress_lens=plan.compress_lens if plan is not None else None,
+            request_starts=plan.request_starts if plan is not None else None,
+        )
+
     def _deep_gemm_prefill(self, inputs: PrefillInputs) -> None:
+        if self._try_causal_prefix(inputs):
+            return
+
         inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:

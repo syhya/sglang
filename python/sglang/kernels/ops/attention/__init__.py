@@ -628,6 +628,7 @@ register_op(
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),
+    ("prefill_indexer_prefix", "fp4_indexer"),
     ("select_candidate_block_ids_triton", "candidate_blocks"),
 ):
     register_op(

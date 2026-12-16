@@ -2,8 +2,10 @@ import torch
 
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    flat_selection_slots,
     fp4_index_logits_decode,
     fp4_index_logits_paged,
+    prefill_indexer_prefix,
 )
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
@@ -67,5 +69,44 @@ def benchmark(batch, length, capacity, impl):
     )
 
 
+@marker.parametrize("requests", [1, 4], [1, 4])
+@marker.parametrize("pages", [False, True], [False, True])
+@marker.benchmark("impl", ["separate", "fused"], gate=["fused"])
+def benchmark_prefix(requests, pages, impl):
+    if torch.cuda.get_device_capability()[0] != 9:
+        marker.skip("Hopper eager prefill")
+    rows = requests * 1024
+    positions = torch.arange(1024, device="cuda").repeat(requests)
+    starts = torch.arange(requests, dtype=torch.int32, device="cuda")
+    starts = starts.repeat_interleave(1024) * 512
+    lengths = ((positions + 1) // 2).int()
+    slots = torch.randperm(requests * 512, device="cuda")
+    raw = torch.empty((rows, 512), dtype=torch.int32, device="cuda")
+    out = torch.empty_like(raw) if pages else None
+
+    def run():
+        if impl == "separate":
+            cols = torch.arange(512, dtype=torch.int32, device="cuda")
+            raw.fill_(-1)
+            torch.where(cols < lengths[:, None], cols, raw, out=raw)
+            if pages:
+                flat_selection_slots(raw, starts, slots, out)
+        else:
+            use_plan = pages and requests > 1
+            written = prefill_indexer_prefix(
+                positions,
+                2,
+                slots,
+                raw,
+                out,
+                compress_lens=lengths if use_plan else None,
+                request_starts=starts if use_plan else None,
+            )
+            assert written
+
+    return marker.do_bench(run, use_cuda_graph=False, disable_log_bandwidth=True)
+
+
 if __name__ == "__main__":
     benchmark.run()
+    benchmark_prefix.run()
